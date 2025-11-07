@@ -1,0 +1,117 @@
+name: Auto-Sync from Source Repository
+
+# Automatische Synchronisation vom Source-Repository (osna-tickets)
+# - Via Webhook-Trigger (sofort bei Änderungen)
+# - Via Scheduled Sync (täglich als Fallback)
+# - Manuell auslösbar
+
+on:
+  # Via Webhook vom Source-Repository
+  repository_dispatch:
+    types: [sync-from-source]
+  # Fallback: Täglich prüfen (2 Uhr morgens)
+  schedule:
+    - cron: '0 2 * * *'
+  # Manuell auslösbar
+  workflow_dispatch:
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Template Repo
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          fetch-depth: 0
+      
+      - name: Setup Git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+      
+      - name: Fetch Source Repository
+        run: |
+          git remote add source https://github.com/WattWelten/osna-tickets.git || git remote set-url source https://github.com/WattWelten/osna-tickets.git
+          git fetch source main
+      
+      - name: Sync F13 Integration Files
+        id: sync
+        run: |
+          # Liste der zu synchronisierenden Dateien
+          FILES=(
+            "src/integration/f13_client.py"
+            "src/integration/f13_sync.py"
+            "src/integration/kb_status.py"
+            "core-api/src/api/integration/f13_endpoints.py"
+          )
+          
+          CHANGED=false
+          CHANGED_FILES=""
+          
+          for file in "${FILES[@]}"; do
+            # Prüfe ob Datei im Source existiert
+            if git cat-file -e source/main:"${file}" 2>/dev/null; then
+              # Prüfe ob Datei geändert wurde
+              if ! git diff --quiet source/main:"${file}" HEAD:"${file}" 2>/dev/null; then
+                echo "Updating ${file}"
+                git checkout source/main -- "${file}"
+                CHANGED=true
+                CHANGED_FILES="${CHANGED_FILES}${file}\n"
+              else
+                echo "No changes in ${file}"
+              fi
+            else
+              echo "File not found in source: ${file}"
+            fi
+          done
+          
+          if [ "$CHANGED" = true ]; then
+            echo "SYNCED=true" >> $GITHUB_ENV
+            echo "CHANGED_FILES<<EOF" >> $GITHUB_OUTPUT
+            echo -e "$CHANGED_FILES" >> $GITHUB_OUTPUT
+            echo "EOF" >> $GITHUB_OUTPUT
+          else
+            echo "SYNCED=false" >> $GITHUB_ENV
+            echo "No changes detected"
+          fi
+      
+      - name: Commit Changes
+        if: env.SYNCED == 'true'
+        run: |
+          git add .
+          
+          # Erstelle Commit-Message
+          COMMIT_MSG="chore: Auto-sync F13 integration from osna-tickets"
+          
+          # Füge Commit-Hash hinzu falls verfügbar
+          if [ -n "${{ github.event.client_payload.commit }}" ]; then
+            COMMIT_MSG="${COMMIT_MSG}\n\nSource commit: ${{ github.event.client_payload.commit }}"
+          fi
+          
+          # Füge geänderte Dateien hinzu
+          if [ -n "${{ steps.sync.outputs.CHANGED_FILES }}" ]; then
+            COMMIT_MSG="${COMMIT_MSG}\n\nChanged files:\n${{ steps.sync.outputs.CHANGED_FILES }}"
+          fi
+          
+          git commit -m "${COMMIT_MSG}" || exit 0
+          git push
+      
+      - name: Create Summary
+        if: always()
+        run: |
+          if [ "${{ env.SYNCED }}" = "true" ]; then
+            echo "## ✅ Sync erfolgreich" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "F13-Integration wurde erfolgreich synchronisiert." >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "### Geänderte Dateien:" >> $GITHUB_STEP_SUMMARY
+            echo '```' >> $GITHUB_STEP_SUMMARY
+            echo "${{ steps.sync.outputs.CHANGED_FILES }}" >> $GITHUB_STEP_SUMMARY
+            echo '```' >> $GITHUB_STEP_SUMMARY
+          else
+            echo "## ℹ️ Keine Änderungen" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "Keine Änderungen im Source-Repository gefunden." >> $GITHUB_STEP_SUMMARY
+          fi
+
